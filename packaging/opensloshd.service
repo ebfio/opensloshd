@@ -1,0 +1,30 @@
+[Unit]
+Description=opensloshd power-allocation daemon (clean-room)
+# Side-by-side, non-destructive deploy model: this unit installs at
+# /usr/bin/opensloshd and never touches the stock /usr/bin/vsloshd on the
+# BMC overlay. Conflicts= keeps the two allocation daemons from ever running
+# at once; cutover and rollback are pure systemctl mask/unmask operations.
+Conflicts=vsloshd.service obmc-chassis-poweroff@0.target
+# Never Wants= the poweron target: manually starting this unit must not be
+# able to power on a powered-off host. It only orders after it, and is
+# pulled in by it, so the allocation is enforced from chassis power-on.
+# Ordering after smbpbid guarantees the RTX control path exists before the
+# first allocation tick.
+After=obmc-chassis-poweron@0.target smbpbid.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/opensloshd
+# systemctl reload sends SIGHUP; the daemon re-reads its configuration
+# file itself on every reload (EnvironmentFile is deliberately absent:
+# systemd freezes startup-provided env across reloads).
+ExecReload=/bin/kill -HUP $MAINPID
+# Restart on crash; the daemon itself never exits on backend errors.
+Restart=on-failure
+RestartSec=2
+# journald captures stderr; the daemon logs only state/cap transitions.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=obmc-chassis-poweron@0.target
