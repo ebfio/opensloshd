@@ -82,7 +82,7 @@ OPENSLOSHD_TOTAL_BUDGET_W=1600
 OPENSLOSHD_BASE_HEADROOM_W=50
 OPENSLOSHD_RTX_CAP_W=300
 ```
-- `opensloshd` cuts `RTX_0` to **300 W first** (cut-before-raise), confirms the write, and then raises GB110 from 950 W to **1,250 W** (`1,550 W` combined — identical to the stock Max-Q thermal/power envelope).
+- `opensloshd` cuts `RTX_0` to **300 W first** (cut-before-raise), confirms the write, and then raises GB110 from 950 W to **1,250 W** (`1,550 W` combined — identical to the stock Max-Q thermal/power envelope). *(Verified live on DGX Station GB300 + RTX PRO 6000 Workstation Edition, whose hardware `MinPowerCapValue` is `150 W` — allowing caps as low as `150 W` for up to `1,400 W` on GB110.)*
 
 ### C. Stock 1,600 W PSU + Mostly-Idle Add-In RTX — *Dynamic Reallocation*
 ```ini
@@ -120,14 +120,18 @@ OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W=75
 ssh root@<bmc-ip> 'cat > /tmp/opensloshd-armv7.tar' < opensloshd-armv7.tar
 
 # 2. Install binary, unit, and config on the persistent BMC overlay
+#    (OpenBMC BusyBox omits `install`, so use `cp` + `chmod`)
 ssh root@<bmc-ip> '
   set -eu
   mkdir -p /tmp/opensloshd-pkg
   tar -xf /tmp/opensloshd-armv7.tar -C /tmp/opensloshd-pkg
-  install -m 0755 /tmp/opensloshd-pkg/opensloshd /usr/bin/opensloshd
-  install -m 0644 /tmp/opensloshd-pkg/opensloshd.service /etc/systemd/system/opensloshd.service
+  cp /tmp/opensloshd-pkg/opensloshd /usr/bin/opensloshd
+  chmod 0755 /usr/bin/opensloshd
+  cp /tmp/opensloshd-pkg/opensloshd.service /etc/systemd/system/opensloshd.service
+  chmod 0644 /etc/systemd/system/opensloshd.service
   if [ ! -f /etc/default/opensloshd ]; then
-    install -m 0644 /tmp/opensloshd-pkg/opensloshd.env.example /etc/default/opensloshd
+    cp /tmp/opensloshd-pkg/opensloshd.env.example /etc/default/opensloshd
+    chmod 0644 /etc/default/opensloshd
   fi
   rm -rf /tmp/opensloshd-pkg /tmp/opensloshd-armv7.tar
   systemctl daemon-reload
