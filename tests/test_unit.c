@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "../src/async_status.h"
 #include "../src/config.h"
 #include "../src/policy.h"
 
@@ -294,6 +295,81 @@ static void test_config_diff_alphas(void)
     clear_all_env();
 }
 
+static void test_async_status(void)
+{
+    char buf[32];
+    char small[8];
+
+    g_name = "async-status";
+
+    expect(vslosh_async_classify_status(
+               "com.nvidia.Async.Status.AsyncOperationStatus.Success") ==
+               VSLOSH_ASYNC_SUCCESS,
+           "Success classified as success");
+    expect(vslosh_async_classify_status(
+               "com.nvidia.Async.Status.AsyncOperationStatus.InProgress") ==
+               VSLOSH_ASYNC_IN_PROGRESS,
+           "InProgress classified as in-progress");
+    expect(vslosh_async_classify_status(
+               "com.nvidia.Async.Status.AsyncOperationStatus.WriteFailure") ==
+               VSLOSH_ASYNC_FAILED,
+           "WriteFailure classified as failed");
+    expect(vslosh_async_classify_status(
+               "com.nvidia.Async.Status.AsyncOperationStatus.InvalidArgument") ==
+               VSLOSH_ASYNC_FAILED,
+           "InvalidArgument classified as failed");
+    expect(vslosh_async_classify_status(
+               "com.nvidia.Async.Status.AsyncOperationStatus.InternalFailure") ==
+               VSLOSH_ASYNC_FAILED,
+           "InternalFailure classified as failed");
+    expect(vslosh_async_classify_status(
+               "com.nvidia.Async.Status.AsyncOperationStatus.Unavailable") ==
+               VSLOSH_ASYNC_FAILED,
+           "Unavailable classified as failed");
+    expect(vslosh_async_classify_status(
+               "com.nvidia.Async.Status.AsyncOperationStatus.Timeout") ==
+               VSLOSH_ASYNC_FAILED,
+           "Timeout classified as failed");
+    expect(vslosh_async_classify_status(
+               "com.nvidia.Async.Status.AsyncOperationStatus.UnsupportedRequest") ==
+               VSLOSH_ASYNC_FAILED,
+           "UnsupportedRequest classified as failed");
+    expect(vslosh_async_classify_status(NULL) == VSLOSH_ASYNC_FAILED,
+           "NULL classified as failed");
+    expect(vslosh_async_classify_status("") == VSLOSH_ASYNC_FAILED,
+           "empty string classified as failed");
+    expect(vslosh_async_classify_status("Success") == VSLOSH_ASYNC_FAILED,
+           "unqualified status rejected");
+    expect(vslosh_async_classify_status(
+               "com.nvidia.Async.Status.AsyncOperationStatus.SuccessX") ==
+               VSLOSH_ASYNC_FAILED,
+           "trailing suffix rejected");
+
+    /* object path validation and bounded copy */
+    expect(vslosh_async_copy_path("/com/nvidia/nsmd/AsyncOperation", buf,
+                                  sizeof(buf)),
+           "valid path copied");
+    expect(strcmp(buf, "/com/nvidia/nsmd/AsyncOperation") == 0,
+           "copied path matches source");
+    expect(!vslosh_async_copy_path(NULL, buf, sizeof(buf)) && buf[0] == '\0',
+           "NULL path rejected and buffer cleared");
+    expect(!vslosh_async_copy_path("", buf, sizeof(buf)) && buf[0] == '\0',
+           "empty path rejected");
+    expect(!vslosh_async_copy_path("/", buf, sizeof(buf)) && buf[0] == '\0',
+           "bare root path rejected");
+    expect(!vslosh_async_copy_path("com/nvidia/nsmd/0", buf, sizeof(buf)) &&
+               buf[0] == '\0',
+           "relative path rejected");
+    expect(vslosh_async_copy_path("/123456", small, sizeof(small)) &&
+               strcmp(small, "/123456") == 0,
+           "exact-fit path accepted");
+    expect(!vslosh_async_copy_path("/1234567", small, sizeof(small)) &&
+               small[0] == '\0',
+           "truncating path rejected");
+    expect(!vslosh_async_copy_path("/ok", NULL, 16), "NULL dst rejected");
+    expect(!vslosh_async_copy_path("/ok", small, 0), "zero-size dst rejected");
+}
+
 int main(void)
 {
     test_helpers();
@@ -303,6 +379,7 @@ int main(void)
     test_config_precedence_and_diff();
     test_config_dynamic_crossvalidation();
     test_config_diff_alphas();
+    test_async_status();
 
     if (g_fails == 0) {
         printf("test_unit: PASS\n");

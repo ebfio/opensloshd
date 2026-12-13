@@ -20,7 +20,7 @@ Read this before deploying any non-default power budget on a DGX Station:
 
 ## Clean-Room Statement
 
-This codebase is derived solely from a clean functional specification and standard public OpenBMC D-Bus interfaces (`xyz.openbmc_project.*`, `org.freedesktop.DBus.*`). No proprietary firmware images, binaries, symbols, disassemblies, or headers were copied or incorporated.
+This codebase is derived solely from a clean functional specification and standard public OpenBMC D-Bus interfaces (`xyz.openbmc_project.*`, `org.freedesktop.DBus.*`, and the public `com.nvidia.Async.*` contract from `NVIDIA/nsmd`). No proprietary firmware images, binaries, symbols, disassemblies, or headers were copied or incorporated.
 
 ---
 
@@ -40,7 +40,7 @@ This codebase is derived solely from a clean functional specification and standa
 - **Hard hardware clamps:** Every target is clamped to each device's reported `[MinPowerCapValue, MaxPowerCapValue]` — no exceptions.
 - **Cut-before-raise ordering:** Whenever budget shifts between the module and the add-in card, the reduction is written and confirmed *before* the recipient's cap rises. If the cut fails, the raise is aborted so the live sum never exceeds budget.
 - **Never fail open:** Losing the `smbpbid` control path after a card has been detected (or stale/missing draw telemetry in `dynamic` mode) drops immediately to the conservative static safe cap and raises `FailsafeActive=true`; recovery is automatic once valid reads resume.
-- **Zero write churn:** Writes `Control.Power.Cap` only when the target differs from the last confirmed hardware cap (or on budget-violating drift). Transient `WriteFailure` errors retry with per-device bounded backoff (`1, 2, 4, 8, 16` ticks) without stalling urgent safety cuts on the healthy device.
+- **Zero write churn & confirmed NSM enforcement:** Writes `Control.Power.Cap` only when the target differs from the last confirmed hardware cap (or on budget-violating drift). Module writes invoke `com.nvidia.Async.Set.Set` and poll `com.nvidia.Async.Status.Status` until `Success` so `nsmd` commits the cap to hardware rather than updating only its in-memory property cache (falling back to `org.freedesktop.DBus.Properties.Set` only if the control object lacks `com.nvidia.Async.Set`). Transient `WriteFailure` errors retry with per-device bounded backoff (`1, 2, 4, 8, 16` ticks) without stalling urgent safety cuts on the healthy device.
 - **Atomic `SIGHUP` hot-reload:** `systemctl reload opensloshd` re-reads `/etc/default/opensloshd` without a reboot. Any malformed or out-of-range key rejects the entire reload and preserves the last-known-good configuration.
 
 ---
@@ -129,6 +129,7 @@ src/config.c              KEY=VALUE + env loader with strict whole-load validati
 src/backend.h             Opaque hardware/clock/D-Bus backend vtable
 src/backend_mock.c        Scripted in-memory backend for deterministic host tests
 src/executor.c            Write discipline: cut-before-raise, dry-run, backoff, logging
+src/async_status.h        Pure com.nvidia.Async.Status classifier & path guard
 src/backend_sdbus.c       Real OpenBMC sd-bus backend (target ARMv7 build only)
 src/main.c                CLI, signals (SIGHUP/SIGTERM/SIGINT), deadline-paced poll loop
 tests/                    Unit suite + 25 scenario tests (normal & ASan+UBSan clean)

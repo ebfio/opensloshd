@@ -2,12 +2,16 @@
  * opensloshd — backend_sdbus.c
  *
  * Real OpenBMC sd-bus backend (target build only). Maps the backend vtable
- * onto the public xyz.openbmc_project.* D-Bus surfaces:
+ * onto the public xyz.openbmc_project.* and com.nvidia.Async.* D-Bus surfaces:
  *
- *   - device control objects: org.freedesktop.DBus.Properties GetAll/Set on
+ *   - device control reads: org.freedesktop.DBus.Properties GetAll on
  *     xyz.openbmc_project.Control.Power.Cap (PowerCap / Min/MaxPowerCapValue)
+ *   - module cap writes: com.nvidia.Async.Set.Set on the NSM control object,
+ *     polling com.nvidia.Async.Status.Status on the returned status object
+ *     until Success (falling back to org.freedesktop.DBus.Properties.Set only
+ *     when the target object does not implement com.nvidia.Async.Set)
+ *   - RTX cap writes: org.freedesktop.DBus.Properties.Set on com.Nvidia.SMBPBI
  *   - draw sensors: GetAll on xyz.openbmc_project.Sensor.Value ("Value")
- *   - RTX control destination: com.Nvidia.SMBPBI (per the specification)
  *   - module control/sensor destinations: resolved lazily through the public
  *     ObjectMapper GetObject interface; caches are cleared when the hosting
  *     service disappears so restarts re-resolve
@@ -18,9 +22,10 @@
  * and property reads actually answer.
  *
  * Clean-room: derived solely from the functional specification and public
- * OpenBMC interface names. MIT license.
+ * OpenBMC / NVIDIA NSM D-Bus interface contracts. MIT license.
  */
 #include "backend_sdbus.h"
+#include "async_status.h"
 
 #include <errno.h>
 #include <math.h>
@@ -38,6 +43,10 @@
 #define PROP_IFACE "org.freedesktop.DBus.Properties"
 #define POWER_CAP_IFACE "xyz.openbmc_project.Control.Power.Cap"
 #define SENSOR_IFACE "xyz.openbmc_project.Sensor.Value"
+#define ASYNC_SET_IFACE "com.nvidia.Async.Set"
+#define ASYNC_STATUS_IFACE "com.nvidia.Async.Status"
+#define ASYNC_POLL_TIMEOUT_MS 5000ULL
+#define ASYNC_POLL_INTERVAL_MS 50U
 #define OBS_PATH "/com/nvidia/PowerSloshing"
 #define OBS_IFACE "com.nvidia.PowerSloshing.Control"
 
@@ -435,6 +444,149 @@ static int sdbus_get_psu_budget(void *ctx, bool *valid, uint32_t *watts)
     return VSLOSH_BACKEND_OK;
 }
 
+static void sdbus_pump(void *ctx, uint32_t slice_ms);
+
+/*
+ * Hardware-enforced write via NVIDIA NSM's com.nvidia.Async.Set interface.
+ *
+ * Calls com.nvidia.Async.Set.Set(iface, prop, variant<uint32>) and polls
+ * com.nvidia.Async.Status.Status on the returned status object path until
+ * Success, a terminal failure status, or a bounded monotonic deadline.
+ *
+ * Sets *unsupported = true ONLY when the target object does not implement
+ * com.nvidia.Async.Set (UnknownInterface / UnknownMethod), allowing the
+ * caller to fall back to org.freedesktop.DBus.Properties.Set. UnknownObject
+ * (absent control object), async failure statuses, and timeouts never set
+ * *unsupported so they never silently degrade to an in-memory shadow write.
+ */
+static int sdbus_async_set_u32(struct sdbus_ctx *c, const char *dest,
+                               const char *path, const char *iface,
+                               const char *prop, uint32_t val,
+                               char *service_cache, bool *unsupported)
+{
+    sd_bus_error e = SD_BUS_ERROR_NULL;
+    sd_bus_message *reply = NULL;
+    const char *async_path = NULL;
+    char status_path[256];
+    uint64_t deadline;
+    int rc;
+
+    if (unsupported != NULL) {
+        *unsupported = false;
+    }
+
+    rc = sd_bus_call_method(c->bus, dest, path, ASYNC_SET_IFACE, "Set", &e,
+                            &reply, "ssv", iface, prop, "u", val);
+    if (rc < 0) {
+        if (sd_bus_error_has_name(&e, SD_BUS_ERROR_UNKNOWN_INTERFACE) ||
+            sd_bus_error_has_name(&e, SD_BUS_ERROR_UNKNOWN_METHOD)) {
+            if (unsupported != NULL) {
+                *unsupported = true;
+            }
+            sd_bus_error_free(&e);
+            sd_bus_message_unref(reply);
+            return VSLOSH_BACKEND_ENOENT;
+        }
+        {
+            int r = err_map(&e, service_cache);
+            fprintf(stderr, "opensloshd: async set %s=%u rejected (%s)\n",
+                    prop, (unsigned)val,
+                    e.name != NULL ? e.name : strerror(-rc));
+            sd_bus_error_free(&e);
+            sd_bus_message_unref(reply);
+            return r;
+        }
+    }
+    sd_bus_error_free(&e);
+
+    rc = sd_bus_message_read(reply, "o", &async_path);
+    if (rc < 0 || !vslosh_async_copy_path(async_path, status_path,
+                                          sizeof(status_path))) {
+        fprintf(stderr,
+                "opensloshd: async set %s=%u returned invalid status path "
+                "(rc=%d)\n",
+                prop, (unsigned)val, rc);
+        sd_bus_message_unref(reply);
+        return VSLOSH_BACKEND_ERROR;
+    }
+    sd_bus_message_unref(reply);
+
+    deadline = monotonic_ms() + ASYNC_POLL_TIMEOUT_MS;
+    for (;;) {
+        sd_bus_message *st_reply = NULL;
+        const char *status_str = NULL;
+        vslosh_async_status_t st;
+        uint64_t now;
+        uint64_t remain;
+        uint32_t wait_ms;
+        struct timespec ts;
+
+        e = SD_BUS_ERROR_NULL;
+        rc = sd_bus_call_method(c->bus, dest, status_path, PROP_IFACE, "Get",
+                                &e, &st_reply, "ss", ASYNC_STATUS_IFACE,
+                                "Status");
+        if (rc < 0) {
+            int r = err_map(&e, service_cache);
+            fprintf(stderr,
+                    "opensloshd: async status poll failed on %s (%s)\n",
+                    status_path, e.name != NULL ? e.name : strerror(-rc));
+            sd_bus_error_free(&e);
+            sd_bus_message_unref(st_reply);
+            return r;
+        }
+        sd_bus_error_free(&e);
+
+        rc = sd_bus_message_enter_container(st_reply, SD_BUS_TYPE_VARIANT, "s");
+        if (rc > 0) {
+            rc = sd_bus_message_read(st_reply, "s", &status_str);
+            (void)sd_bus_message_exit_container(st_reply);
+        } else if (rc == 0) {
+            rc = -EBADMSG;
+        }
+        if (rc < 0 || status_str == NULL) {
+            fprintf(stderr,
+                    "opensloshd: async status reply malformed on %s (rc=%d)\n",
+                    status_path, rc);
+            sd_bus_message_unref(st_reply);
+            return VSLOSH_BACKEND_ERROR;
+        }
+
+        st = vslosh_async_classify_status(status_str);
+        if (st == VSLOSH_ASYNC_SUCCESS) {
+            sd_bus_message_unref(st_reply);
+            return VSLOSH_BACKEND_OK;
+        }
+        if (st != VSLOSH_ASYNC_IN_PROGRESS) {
+            fprintf(stderr,
+                    "opensloshd: async set %s=%u failed on %s: %s\n", prop,
+                    (unsigned)val, status_path, status_str);
+            sd_bus_message_unref(st_reply);
+            return VSLOSH_BACKEND_ERROR;
+        }
+        sd_bus_message_unref(st_reply);
+
+        now = monotonic_ms();
+        if (now >= deadline) {
+            fprintf(stderr,
+                    "opensloshd: async set %s=%u timed out after %llu ms "
+                    "on %s\n",
+                    prop, (unsigned)val,
+                    (unsigned long long)ASYNC_POLL_TIMEOUT_MS, status_path);
+            return VSLOSH_BACKEND_ERROR;
+        }
+
+        /* Keep observability getters responsive while waiting on NSM */
+        sdbus_pump(c, 0);
+
+        remain = deadline - now;
+        wait_ms = remain < ASYNC_POLL_INTERVAL_MS ? (uint32_t)remain
+                                                  : ASYNC_POLL_INTERVAL_MS;
+        ts.tv_sec = (time_t)(wait_ms / 1000u);
+        ts.tv_nsec = (long)(wait_ms % 1000u) * 1000000L;
+        (void)nanosleep(&ts, NULL);
+    }
+}
+
 static int sdbus_write_cap(void *ctx, int dev, uint32_t watts)
 {
     struct sdbus_ctx *c = (struct sdbus_ctx *)ctx;
@@ -455,8 +607,20 @@ static int sdbus_write_cap(void *ctx, int dev, uint32_t watts)
         return VSLOSH_BACKEND_ERROR;
     }
 
+    if (dev == VSLOSH_DEV_GB) {
+        bool unsupported = false;
+
+        rc = sdbus_async_set_u32(c, dest, path, POWER_CAP_IFACE, "PowerCap",
+                                 watts, c->gb_service, &unsupported);
+        if (rc == VSLOSH_BACKEND_OK || !unsupported) {
+            return rc;
+        }
+        /* Target control object does not implement com.nvidia.Async.Set:
+         * fall back to org.freedesktop.DBus.Properties.Set. */
+    }
+
     rc = sd_bus_call_method(c->bus, dest, path, PROP_IFACE, "Set", &e, NULL,
-                           "ssv", POWER_CAP_IFACE, "PowerCap", "u", watts);
+                            "ssv", POWER_CAP_IFACE, "PowerCap", "u", watts);
     if (rc < 0) {
         int r = err_map(&e, dev == VSLOSH_DEV_GB ? c->gb_service : NULL);
         sd_bus_error_free(&e);

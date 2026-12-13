@@ -12,7 +12,7 @@ BUILD   := build/host
 CORE_SRC := src/policy.c src/config.c
 MOCK_SRC := src/backend_mock.c src/executor.c
 HDRS     := src/policy.h src/config.h src/backend.h src/backend_mock.h \
-            src/executor.h
+            src/executor.h src/async_status.h
 
 .PHONY: all test clean
 
