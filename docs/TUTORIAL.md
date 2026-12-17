@@ -103,11 +103,14 @@ OPENSLOSHD_RTX_DRAW_SENSOR=RTX_0_Power
 ```ini
 OPENSLOSHD_MODE=passthrough
 OPENSLOSHD_ALLOW_UNBOUNDED_PSU=1
+OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM=1
 OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W=75
 ```
-- Leaves the externally powered RTX completely untouched and sets GB110 to **`1,525 W`** (`1,600 W - 75 W` PCIe x16 edge-connector reserve).
+- Starts **disarmed** on every daemon start / chassis power-off (holding `950 W` GB110 / RTX untouched, reason `passthrough-disarmed`). After confirming the external PSU is connected, arm it for the current run:
+  `busctl call com.nvidia.PowerSloshing /com/nvidia/PowerSloshing com.nvidia.PowerSloshing.Control ArmPassthrough` (use `DisarmPassthrough` to drop back immediately).
+- Once armed, leaves the externally powered RTX completely untouched and sets GB110 to **`1,525 W`** (`1,600 W - 75 W` PCIe x16 edge-connector reserve).
 - **Hardware requirement:** Ensure the external PSU is power-sequenced with the Station PSU and shares a common ground (e.g., an Add2PSU `PS_ON#` relay).
-- If you have an **upgraded main internal PSU** rather than an external GPU PSU, set `OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W=0` for the full `1,600 W` GB110 cap.
+- If you have an **upgraded main internal PSU** rather than an external GPU PSU, set `OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM=0` and `OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W=0` for the full `1,600 W` GB110 cap.
 
 ---
 
@@ -198,5 +201,6 @@ ssh root@<bmc-ip> 'rm -f /usr/bin/opensloshd /etc/systemd/system/opensloshd.serv
 | `GLIBC_2.34 not found` when launching `/tmp/opensloshd` | Older OpenBMC image (`glibc < 2.34`). Rebuild with `BASE_IMAGE=debian:bullseye packaging/build-armv7.sh`. |
 | `scp` fails against OpenBMC | Dropbear SSH may omit the `scp` server binary. Stream over SSH instead: `ssh root@<bmc-ip> 'cat > /tmp/opensloshd && chmod 755 /tmp/opensloshd' < opensloshd`. |
 | `passthrough` logs `static-safe` instead of `passthrough` | Safety interlock engaged: set `OPENSLOSHD_ALLOW_UNBOUNDED_PSU=1` explicitly in `/etc/default/opensloshd` and reload. |
+| `passthrough` logs `passthrough-disarmed` (`950 W`) | Waiting for manual in-memory arm after start/power-off (`OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM=1`). Verify the external PSU is attached, then call `ArmPassthrough` via `busctl`. |
 | `FailsafeActive = true` in `dynamic` mode | Verify both draw sensors exist and return finite values: `busctl get-property com.Nvidia.SMBPBI /xyz/openbmc_project/sensors/power/RTX_0_Power xyz.openbmc_project.Sensor.Value Value` and `busctl get-property xyz.openbmc_project.NSM /xyz/openbmc_project/sensors/power/Chassis_0_TotalModule_Power_0 xyz.openbmc_project.Sensor.Value Value`. |
 | `SIGHUP reload: rejected configuration (...)` | Check `journalctl -u opensloshd.service` for the exact offending key and valid range in [`opensloshd.env.example`](../packaging/opensloshd.env.example); the daemon remains safely on its previous config. |

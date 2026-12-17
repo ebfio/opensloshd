@@ -129,6 +129,16 @@ void harness_reload(harness_t *h, const char *conf_lines)
     h->reload_result = vslosh_executor_reload(&h->ex, NULL);
 }
 
+int harness_set_passthrough_armed(harness_t *h, bool armed)
+{
+    return vslosh_executor_set_passthrough_armed(&h->ex, armed);
+}
+
+bool harness_passthrough_armed(const harness_t *h)
+{
+    return vslosh_executor_passthrough_armed(&h->ex);
+}
+
 void h_set_gb(harness_t *h, bool present, uint32_t min_w, uint32_t max_w,
              uint32_t enforced_w)
 {

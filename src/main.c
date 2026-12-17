@@ -32,6 +32,20 @@
 
 static volatile sig_atomic_t g_reload = 0;
 static volatile sig_atomic_t g_quit = 0;
+#if defined(OPENSLOSHD_WITH_SDBUS)
+static bool g_wake = false;
+
+static int on_passthrough_arm(void *ctx, bool armed)
+{
+    vslosh_executor_t *ex = (vslosh_executor_t *)ctx;
+    int rc = vslosh_executor_set_passthrough_armed(ex, armed);
+
+    if (rc == VSLOSH_ARM_OK) {
+        g_wake = true;
+    }
+    return rc;
+}
+#endif
 
 static void on_signal(int sig)
 {
@@ -123,6 +137,7 @@ int main(int argc, char **argv)
      * startup snapshot: repoint it and rebuild the sensor paths now, and
      * again after every applied SIGHUP reload */
     vslosh_backend_sdbus_reconfig(backend, &ex.cfg);
+    vslosh_backend_sdbus_set_arm_handler(backend, on_passthrough_arm, &ex);
 
     /* bus-name claim policy: never claim in dry-run unless explicitly asked,
      * and then only under a suffixed name so a shadow run can never
@@ -158,13 +173,17 @@ int main(int argc, char **argv)
 #endif
         }
 
+#if defined(OPENSLOSHD_WITH_SDBUS)
+        g_wake = false;
+#endif
         (void)vslosh_executor_tick(&ex);
 
 #if defined(OPENSLOSHD_WITH_SDBUS)
         vslosh_backend_sdbus_update_observability(
             backend, vslosh_executor_output(&ex),
             vslosh_mode_str(ex.cfg.pol.mode),
-            vslosh_executor_dry_run(&ex));
+            vslosh_executor_dry_run(&ex),
+            vslosh_executor_passthrough_armed(&ex));
 #endif
 
         /* Poll interval paced against a real CLOCK_MONOTONIC deadline:
@@ -183,6 +202,11 @@ int main(int argc, char **argv)
                 if (g_quit || g_reload) {
                     break;
                 }
+#if defined(OPENSLOSHD_WITH_SDBUS)
+                if (g_wake) {
+                    break;
+                }
+#endif
                 now = backend->now_ms(backend->ctx);
                 if (now >= deadline) {
                     break;

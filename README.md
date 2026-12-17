@@ -31,7 +31,7 @@ This codebase is derived solely from a clean functional specification and standa
 | **`cap-honoring`** *(default)* | No add-in card: module gets the full budget (`1,600 W`). Card present: honors the card's currently enforced cap (e.g., host `nvidia-smi -pl`) or explicit `OPENSLOSHD_RTX_CAP_W`, and allocates `budget - headroom - card_cap` to the module. Never silently raises a user cap; cuts downward only if the combined sum would exceed budget. Zero 1 Hz OCP race because hardware enforces the card's own cap in microseconds. |
 | **`dynamic`** *(opt-in)* | Asymmetric-EMA reallocation (fast attack on rising load, slow release on falling load) using live `RTX_0_Power` and `Chassis_0_TotalModule_Power_0` draw, with explicit burst headroom, single-step rate limits, symmetric hysteresis deadband, and pair-invariant sum enforcement. |
 | **`static`** | Conservative fixed fallback: `module = budget - headroom - max(last_known_card_max, 600 W)`. |
-| **`passthrough`** *(external/upgraded PSU only)* | Leaves the add-in card untouched and sets the module to `gb_max - OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W` (default `75 W` → **`1,525 W`**; set to `0` for `1,600 W` on an upgraded main PSU). Refuses to activate (falls back to `static` with a warning) unless `OPENSLOSHD_ALLOW_UNBOUNDED_PSU=1` is explicitly set. |
+| **`passthrough`** *(external/upgraded PSU only)* | Leaves the add-in card untouched and sets the module to `gb_max - OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W` (default `75 W` → **`1,525 W`**; set to `0` for `1,600 W` on an upgraded main PSU). Refuses to activate (falls back to `static`) unless `OPENSLOSHD_ALLOW_UNBOUNDED_PSU=1` is set. By default (`OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM=1`), it also starts **disarmed** on every start / chassis power-off (holding the conservative `static` cap with reason `passthrough-disarmed`) until armed in memory via `ArmPassthrough`. |
 
 ---
 
@@ -77,9 +77,16 @@ OPENSLOSHD_DYNAMIC_HYSTERESIS_W=20
 ```ini
 OPENSLOSHD_MODE=passthrough
 OPENSLOSHD_ALLOW_UNBOUNDED_PSU=1
+OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM=1
 OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W=75
 ```
-*(For an upgraded main chassis PSU rather than a separate GPU PSU, set `OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W=0` for the full `1,600 W`.)*
+After power-on (or a daemon restart), confirm the external PSU is connected and arm passthrough for the current run:
+```bash
+busctl call com.nvidia.PowerSloshing /com/nvidia/PowerSloshing com.nvidia.PowerSloshing.Control ArmPassthrough
+# Drop back to the static safe cap immediately without rebooting:
+busctl call com.nvidia.PowerSloshing /com/nvidia/PowerSloshing com.nvidia.PowerSloshing.Control DisarmPassthrough
+```
+The arm latch is strictly in memory: a chassis power-off/on, AC cycle, BMC reboot, daemon restart, or `SIGHUP` leaving `passthrough` / clearing `OPENSLOSHD_ALLOW_UNBOUNDED_PSU` resets it to disarmed. *(For a permanently upgraded main chassis PSU, set `OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM=0` and `OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W=0`.)*
 
 ---
 
@@ -115,9 +122,10 @@ Read-only properties are exported at path `/com/nvidia/PowerSloshing` on interfa
 - `ActiveCapReason` (`s`)
 - `FailsafeActive` (`b`)
 - `DryRun` (`b`)
+- `PassthroughArmed` (`b`)
 - `LastTelemetryAgeMs` (`t`)
 
-No D-Bus property setters exist; runtime configuration changes go exclusively through `/etc/default/opensloshd` + `SIGHUP` (or host-side `nvidia-smi -pl` in `cap-honoring` mode).
+No D-Bus property setters exist; persistent configuration changes go exclusively through `/etc/default/opensloshd` + `SIGHUP` (or host-side `nvidia-smi -pl` in `cap-honoring` mode). Two privileged system-bus methods (no `UNPRIVILEGED` flag) control only the volatile in-memory passthrough latch: `ArmPassthrough` and `DisarmPassthrough` (returning a D-Bus error if the active config does not permit arming or if `OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM=0` prevents disarming).
 
 ---
 

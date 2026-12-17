@@ -26,6 +26,7 @@ static const char *R_CAP = "cap-honoring";
 static const char *R_NO_RTX = "no-rtx";
 static const char *R_STATIC = "static-safe";
 static const char *R_PASS = "passthrough";
+static const char *R_PASS_DISARMED = "passthrough-disarmed";
 static const char *R_DYN = "dynamic-rebalance";
 
 static int g_fails_before;
@@ -443,13 +444,13 @@ static void t_write_failure(void)
     end();
 }
 
-/* ---------- 11. passthrough refuses without the explicit opt-in ---------- */
+/* ---------- 11. passthrough refuses without opt-in and manual arm ---------- */
 
 static void t_passthrough(void)
 {
     harness_t *h;
 
-    begin("passthrough refuses without ALLOW_UNBOUNDED_PSU=1");
+    begin("passthrough requires opt-in and manual arm");
     h = harness_new("OPENSLOSHD_MODE=passthrough\n");
     h_expect(h != NULL, "harness");
     if (h == NULL) { end(); return; }
@@ -461,28 +462,54 @@ static void t_passthrough(void)
     h_expect(strcmp(vslosh_reason_str(h_out(h)->reason), R_STATIC) == 0,
              "refused: acts as static");
     h_expect(h_last_write(h, DEV_GB) == 950, "refused: conservative 950W");
+    h_expect(harness_set_passthrough_armed(h, true) ==
+                 VSLOSH_ARM_NO_UNBOUNDED_PSU,
+             "arm rejected without ALLOW_UNBOUNDED_PSU=1");
+    h_expect(!harness_passthrough_armed(h), "remains disarmed after rejection");
 
     harness_reload(h, "OPENSLOSHD_MODE=passthrough\n"
                      "OPENSLOSHD_ALLOW_UNBOUNDED_PSU=1\n");
     h_expect(h->reload_result == 1, "reload applied");
     harness_tick(h, 1);
+    h_expect(strcmp(vslosh_reason_str(h_out(h)->reason), R_PASS_DISARMED) == 0,
+             "opted-in but disarmed: reason passthrough-disarmed");
+    h_expect(h_last_write(h, DEV_GB) == 950u,
+             "disarmed: holds conservative 950W");
+    h_expect(h_writes(h, DEV_RTX) == 0, "disarmed never touches RTX");
+
+    h_expect(harness_set_passthrough_armed(h, true) == VSLOSH_ARM_OK,
+             "arm accepted with ALLOW_UNBOUNDED_PSU=1");
+    h_expect(harness_passthrough_armed(h), "armed flag set");
+    harness_tick(h, 1);
     h_expect(strcmp(vslosh_reason_str(h_out(h)->reason), R_PASS) == 0,
-             "opted-in: reason passthrough");
+             "armed: reason passthrough");
     h_expect(h_last_write(h, DEV_GB) == 1525u,
-             "opted-in: module max minus the default 75W slot reserve");
+             "armed: module max minus the default 75W slot reserve");
     h_expect(h_writes(h, DEV_RTX) == 0, "passthrough never touches RTX");
 
-    /* an explicitly zeroed reserve moves the module to its full maximum */
+    /* an explicitly zeroed reserve moves the module to its full maximum
+     * while staying armed across an unrelated reserve reload */
     harness_reload(h, "OPENSLOSHD_MODE=passthrough\n"
                      "OPENSLOSHD_ALLOW_UNBOUNDED_PSU=1\n"
                      "OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W=0\n");
     h_expect(h->reload_result == 1, "reserve reload applied");
     h_expect(h_log_has(h, "ext_psu_slot_reserve_w 75->0"),
              "diff names the reserve change");
+    h_expect(harness_passthrough_armed(h), "stays armed across reserve reload");
     harness_tick(h, 1);
     h_expect(h_last_write(h, DEV_GB) == 1600u,
              "explicit 0W reserve: module at hardware maximum");
     h_expect(h_writes(h, DEV_RTX) == 0, "still never touches RTX");
+
+    /* disarm drops immediately back to the static safe cap */
+    h_expect(harness_set_passthrough_armed(h, false) == VSLOSH_ARM_OK,
+             "disarm accepted");
+    h_expect(!harness_passthrough_armed(h), "armed flag cleared");
+    harness_tick(h, 1);
+    h_expect(strcmp(vslosh_reason_str(h_out(h)->reason), R_PASS_DISARMED) == 0,
+             "disarmed: reason passthrough-disarmed");
+    h_expect(h_last_write(h, DEV_GB) == 950u, "disarmed: cut back to 950W");
+    h_expect(h_writes(h, DEV_RTX) == 0, "disarm never touches RTX");
     harness_free(h);
     end();
 }
@@ -855,12 +882,13 @@ static void r5_uint32max_cap(void)
     end();
 }
 
-/* r6: opted-in passthrough with a missing draw sensor still operates */
+/* r6: armed passthrough with a missing draw sensor still operates;
+ * while disarmed, smbpbid control-path loss still trips failsafe */
 static void r6_passthrough_no_draw(void)
 {
     harness_t *h;
 
-    begin("audit r6: passthrough opt-in with missing RTX_0_Power");
+    begin("audit r6: passthrough arm + missing telemetry/ctrl");
     h = harness_new("OPENSLOSHD_MODE=passthrough\n"
                     "OPENSLOSHD_ALLOW_UNBOUNDED_PSU=1\n");
     h_expect(h != NULL, "harness");
@@ -868,15 +896,131 @@ static void r6_passthrough_no_draw(void)
 
     gb_std(h, 0);
     rtx_std(h, 600);
-    /* draw sensor never valid */
+    /* draw sensor never valid; disarmed holds static safe cap */
+    harness_tick(h, 1);
+    h_expect(strcmp(vslosh_reason_str(h_out(h)->reason), R_PASS_DISARMED) == 0,
+             "disarmed: holds passthrough-disarmed");
+    h_expect(h_last_write(h, DEV_GB) == 950u, "disarmed: 950W");
+
+    /* control-path loss while disarmed must still enter failsafe */
+    h_set_rtx(h, false, 0, 0, 0);
+    harness_tick(h, 1);
+    h_expect(h_out(h)->failsafe,
+             "disarmed: smbpbid loss triggers failsafe");
+    h_expect(strcmp(vslosh_reason_str(h_out(h)->reason), R_FAILSAFE) == 0,
+             "disarmed: reason failsafe-stale-telemetry");
+
+    /* restore card, arm passthrough, draw sensor still absent */
+    rtx_std(h, 600);
+    h_expect(harness_set_passthrough_armed(h, true) == VSLOSH_ARM_OK,
+             "arm accepted");
     harness_tick(h, 1);
     h_expect(!h_out(h)->failsafe,
-             "opted-in passthrough: no failsafe on missing telemetry");
+             "armed passthrough: no failsafe on missing telemetry");
     h_expect(strcmp(vslosh_reason_str(h_out(h)->reason), R_PASS) == 0,
-             "opted-in passthrough: reason passthrough");
+             "armed passthrough: reason passthrough");
     h_expect(h_last_write(h, DEV_GB) == 1525u,
              "module max minus the default 75W slot reserve");
     h_expect(h_writes(h, DEV_RTX) == 0, "passthrough never touches RTX");
+    harness_free(h);
+    end();
+}
+
+/* r9: passthrough arm latch lifecycle (mode guard, restart cut, SIGHUP
+ * auto-disarm, require_arm=0 opt-out, no-RTX startup) */
+static void r9_passthrough_arm_lifecycle(void)
+{
+    harness_t *h;
+    const char *pass_cfg = "OPENSLOSHD_MODE=passthrough\n"
+                           "OPENSLOSHD_ALLOW_UNBOUNDED_PSU=1\n";
+
+    begin("r9: passthrough arm latch lifecycle");
+
+    /* 1. Rejected in cap-honoring; disarm is idempotent */
+    h = harness_new("OPENSLOSHD_MODE=cap-honoring\n");
+    h_expect(h != NULL, "harness cap-honoring");
+    if (h == NULL) { end(); return; }
+    h_expect(harness_set_passthrough_armed(h, true) ==
+                 VSLOSH_ARM_NOT_PASSTHROUGH,
+             "arm rejected outside passthrough");
+    h_expect(harness_set_passthrough_armed(h, false) == VSLOSH_ARM_OK,
+             "disarm outside passthrough is idempotent OK");
+    harness_free(h);
+
+    /* 2. Fresh start with hardware left at 1525W (restart/power cycle) and
+     * no RTX yet must stay disarmed and cut to 950W (never fail open) */
+    h = harness_new(pass_cfg);
+    h_expect(h != NULL, "harness restart");
+    if (h == NULL) { end(); return; }
+    h_expect(h_log_has(h, "PASSTHROUGH disarmed on start"),
+             "startup logs disarmed notice");
+    gb_std(h, 1525);
+    harness_tick(h, 1);
+    h_expect(strcmp(vslosh_reason_str(h_out(h)->reason), R_PASS_DISARMED) == 0,
+             "no-RTX disarmed: passthrough-disarmed");
+    h_expect(h_last_write(h, DEV_GB) == 950u,
+             "restart while armed cuts 1525W -> 950W");
+
+    /* 3. Arm, then SIGHUP leaves passthrough -> auto-disarms; returning
+     * to passthrough stays disarmed until manually re-armed */
+    rtx_std(h, 600);
+    h_expect(harness_set_passthrough_armed(h, true) == VSLOSH_ARM_OK,
+             "arm before mode switch");
+    harness_tick(h, 1);
+    h_expect(h_last_write(h, DEV_GB) == 1525u, "armed at 1525W");
+    harness_reload(h, "OPENSLOSHD_MODE=cap-honoring\n"
+                      "OPENSLOSHD_ALLOW_UNBOUNDED_PSU=1\n");
+    h_expect(!harness_passthrough_armed(h),
+             "SIGHUP leaving passthrough clears arm");
+    h_expect(h_log_has(h, "PASSTHROUGH auto-disarmed"),
+             "auto-disarm logged");
+    harness_reload(h, pass_cfg);
+    harness_tick(h, 1);
+    h_expect(!harness_passthrough_armed(h),
+             "returning to passthrough remains disarmed");
+    h_expect(h_last_write(h, DEV_GB) == 950u,
+             "returning to passthrough holds 950W");
+
+    /* 4. Arm, then SIGHUP clears ALLOW_UNBOUNDED_PSU -> auto-disarms */
+    h_expect(harness_set_passthrough_armed(h, true) == VSLOSH_ARM_OK,
+             "re-arm before unbounded clear");
+    harness_tick(h, 1);
+    h_expect(h_last_write(h, DEV_GB) == 1525u, "re-armed at 1525W");
+    harness_reload(h, "OPENSLOSHD_MODE=passthrough\n"
+                      "OPENSLOSHD_ALLOW_UNBOUNDED_PSU=0\n");
+    h_expect(!harness_passthrough_armed(h),
+             "clearing ALLOW_UNBOUNDED_PSU auto-disarms");
+    harness_tick(h, 1);
+    h_expect(h_last_write(h, DEV_GB) == 950u, "unbounded cleared -> 950W");
+    harness_free(h);
+
+    /* 5. REQUIRE_ARM=0 activates immediately; disarm refuses loudly;
+     * flipping REQUIRE_ARM 0->1 via SIGHUP disarms even if armed was called */
+    h = harness_new("OPENSLOSHD_MODE=passthrough\n"
+                    "OPENSLOSHD_ALLOW_UNBOUNDED_PSU=1\n"
+                    "OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM=0\n");
+    h_expect(h != NULL, "harness require_arm=0");
+    if (h == NULL) { end(); return; }
+    gb_std(h, 950);
+    rtx_std(h, 600);
+    harness_tick(h, 1);
+    h_expect(strcmp(vslosh_reason_str(h_out(h)->reason), R_PASS) == 0,
+             "require_arm=0 activates immediately");
+    h_expect(h_last_write(h, DEV_GB) == 1525u, "require_arm=0 -> 1525W");
+    h_expect(harness_set_passthrough_armed(h, false) ==
+                 VSLOSH_ARM_NOT_REQUIRED,
+             "disarm reports NOT_REQUIRED when require_arm=0");
+    h_expect(harness_set_passthrough_armed(h, true) == VSLOSH_ARM_OK,
+             "arm succeeds under require_arm=0");
+    harness_reload(h, pass_cfg);
+    h_expect(h_log_has(h, "passthrough_require_arm 0->1"),
+             "diff logs require_arm 0->1");
+    h_expect(!harness_passthrough_armed(h),
+             "enabling require_arm on reload clears armed latch");
+    harness_tick(h, 1);
+    h_expect(strcmp(vslosh_reason_str(h_out(h)->reason), R_PASS_DISARMED) == 0,
+             "enabling require_arm drops to passthrough-disarmed");
+    h_expect(h_last_write(h, DEV_GB) == 950u, "drops 1525W -> 950W");
     harness_free(h);
     end();
 }
@@ -979,6 +1123,7 @@ int main(void)
     r6_passthrough_no_draw();
     r7_per_device_backoff();
     r8_explicit_cap_missing_read();
+    r9_passthrough_arm_lifecycle();
 
     if (h_fail_count() == 0) {
         printf("test_scenarios: PASS\n");

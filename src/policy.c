@@ -64,9 +64,9 @@ static const char *MODE_STR[] = {
 };
 
 static const char *REASON_STR[] = {
-    "startup",           "no-rtx",           "cap-honoring",
-    "dynamic-rebalance", "static-safe",      "failsafe-stale-telemetry",
-    "passthrough",       "unready",
+    "startup",              "no-rtx",      "cap-honoring",
+    "dynamic-rebalance",    "static-safe", "failsafe-stale-telemetry",
+    "passthrough",          "unready",     "passthrough-disarmed",
 };
 
 const char *vslosh_mode_str(vslosh_mode_t m)
@@ -79,7 +79,7 @@ const char *vslosh_mode_str(vslosh_mode_t m)
 
 const char *vslosh_reason_str(vslosh_reason_t r)
 {
-    if ((unsigned)r > VSLOSH_REASON_UNREADY) {
+    if ((unsigned)r >= sizeof(REASON_STR) / sizeof(REASON_STR[0])) {
         return "?";
     }
     return REASON_STR[r];
@@ -96,9 +96,44 @@ void vslosh_policy_init(vslosh_state_t *st, const vslosh_config_t *cfg)
     st->backoff_mult[VSLOSH_DEV_RTX] = 1;
 }
 
+static bool passthrough_active(const vslosh_state_t *st)
+{
+    return st->cfg.mode == VSLOSH_MODE_PASSTHROUGH &&
+           st->cfg.allow_unbounded_psu &&
+           (!st->cfg.passthrough_require_arm || st->passthrough_armed);
+}
+
 void vslosh_policy_reconfig(vslosh_state_t *st, const vslosh_config_t *cfg)
 {
+    bool enabling_arm_gate =
+        !st->cfg.passthrough_require_arm && cfg->passthrough_require_arm;
+
     st->cfg = *cfg;
+    if (cfg->mode != VSLOSH_MODE_PASSTHROUGH ||
+        !cfg->allow_unbounded_psu || enabling_arm_gate) {
+        st->passthrough_armed = false;
+    }
+}
+
+int vslosh_policy_set_passthrough_armed(vslosh_state_t *st, bool armed)
+{
+    if (armed) {
+        if (st->cfg.mode != VSLOSH_MODE_PASSTHROUGH) {
+            return VSLOSH_ARM_NOT_PASSTHROUGH;
+        }
+        if (!st->cfg.allow_unbounded_psu) {
+            return VSLOSH_ARM_NO_UNBOUNDED_PSU;
+        }
+        st->passthrough_armed = true;
+        return VSLOSH_ARM_OK;
+    }
+
+    st->passthrough_armed = false;
+    if (st->cfg.mode == VSLOSH_MODE_PASSTHROUGH &&
+        st->cfg.allow_unbounded_psu && !st->cfg.passthrough_require_arm) {
+        return VSLOSH_ARM_NOT_REQUIRED;
+    }
+    return VSLOSH_ARM_OK;
 }
 
 /* ---- internal: per-device view */
@@ -454,8 +489,7 @@ void vslosh_policy_tick(vslosh_state_t *st, const vslosh_input_t *in,
                      age_ms > st->cfg.stale_ms;
     }
     stale = ctrl_lost || draw_stale;
-    if (st->cfg.mode == VSLOSH_MODE_PASSTHROUGH &&
-        st->cfg.allow_unbounded_psu) {
+    if (passthrough_active(st)) {
         stale = false;
     }
 
@@ -517,6 +551,13 @@ void vslosh_policy_tick(vslosh_state_t *st, const vslosh_input_t *in,
                     alloc_failsafe(st, budget, &a);
                 } else {
                     alloc_static(st, budget, &rtx, &a);
+                }
+            } else if (!passthrough_active(st)) {
+                if (!rtx.ready && st->rtx_ever_seen) {
+                    alloc_failsafe(st, budget, &a);
+                } else {
+                    alloc_static(st, budget, &rtx, &a);
+                    a.reason = VSLOSH_REASON_PASSTHROUGH_DISARMED;
                 }
             } else {
                 /* unbounded external PSU confirmed: the module gets its

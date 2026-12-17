@@ -51,4 +51,10 @@ const vslosh_output_t *vslosh_executor_output(const vslosh_executor_t *ex);
 
 bool vslosh_executor_dry_run(const vslosh_executor_t *ex);
 
+/* Arm or disarm passthrough mode in memory. Logs transitions/rejections and
+ * returns a VSLOSH_ARM_* code. */
+int vslosh_executor_set_passthrough_armed(vslosh_executor_t *ex, bool armed);
+
+bool vslosh_executor_passthrough_armed(const vslosh_executor_t *ex);
+
 #endif /* VSLOSH_EXECUTOR_H */

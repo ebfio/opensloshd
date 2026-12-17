@@ -31,11 +31,20 @@ void vslosh_backend_sdbus_claim(vslosh_backend_t *b, bool dry_run_suffix);
 void vslosh_backend_sdbus_reconfig(vslosh_backend_t *b,
                                    const vslosh_cfg_t *cfg);
 
+/* Callback invoked when a privileged D-Bus caller invokes ArmPassthrough or
+ * DisarmPassthrough. Must return a VSLOSH_ARM_* code and must not perform
+ * re-entrant backend I/O (sdbus_pump runs while waiting on async NSM writes). */
+typedef int (*vslosh_arm_fn)(void *ctx, bool armed);
+
+void vslosh_backend_sdbus_set_arm_handler(vslosh_backend_t *b,
+                                          vslosh_arm_fn fn, void *ctx);
+
 /* Refresh the read-only observability property values. dry_run is the
  * effective dry-run state (config OR CLI) supplied by the caller. */
 void vslosh_backend_sdbus_update_observability(vslosh_backend_t *b,
-                                              const vslosh_output_t *out,
-                                              const char *mode_str,
-                                              bool dry_run);
+                                               const vslosh_output_t *out,
+                                               const char *mode_str,
+                                               bool dry_run,
+                                               bool passthrough_armed);
 
 #endif /* VSLOSH_BACKEND_SDBUS_H */

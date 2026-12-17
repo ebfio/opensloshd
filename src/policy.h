@@ -36,6 +36,9 @@ typedef struct {
     double   dyn_attack_alpha;    /* (0,1) */
     double   dyn_release_alpha;   /* (0,1) */
     bool     allow_unbounded_psu; /* OPENSLOSHD_ALLOW_UNBOUNDED_PSU */
+    bool     passthrough_require_arm; /* OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM:
+                                       * default true; passthrough stays in
+                                       * static safe cap until armed in memory */
     uint32_t ext_psu_slot_reserve_w; /* OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W:
                                       * PCIe x16 edge-connector draw that
                                       * stays on the internal PSU even with
@@ -76,6 +79,7 @@ typedef enum {
     VSLOSH_REASON_FAILSAFE_STALE,     /* stale/missing telemetry safe cap */
     VSLOSH_REASON_PASSTHROUGH,        /* unbounded external PSU confirmed */
     VSLOSH_REASON_UNREADY,            /* device caps unreadable, waiting */
+    VSLOSH_REASON_PASSTHROUGH_DISARMED, /* passthrough opted-in, awaiting manual arm */
 } vslosh_reason_t;
 
 typedef struct {
@@ -119,6 +123,11 @@ typedef struct {
     double   ema_rtx_w;
     bool     ema_initialized;  /* EMA seeded from the first valid sample */
 
+    /* volatile in-memory arm latch for passthrough mode (never persisted;
+     * cleared on startup, leaving passthrough, clearing allow_unbounded_psu,
+     * or enabling passthrough_require_arm on reload) */
+    bool     passthrough_armed;
+
     /* failsafe + backoff (per-device: an RTX WriteFailure storm must
      * never stall safety-critical GB110 cuts) */
     bool     failsafe_active;
@@ -134,6 +143,22 @@ void vslosh_policy_init(vslosh_state_t *st, const vslosh_config_t *cfg);
 
 /* Swap in a newly validated config on SIGHUP; device/telemetry state is kept. */
 void vslosh_policy_reconfig(vslosh_state_t *st, const vslosh_config_t *cfg);
+
+enum {
+    VSLOSH_ARM_OK = 0,
+    VSLOSH_ARM_NOT_PASSTHROUGH = -1,
+    VSLOSH_ARM_NO_UNBOUNDED_PSU = -2,
+    VSLOSH_ARM_NOT_REQUIRED = -3,
+};
+
+/*
+ * Set the volatile in-memory passthrough arm latch.
+ * Arming requires mode=passthrough and allow_unbounded_psu=true; otherwise
+ * returns a negative VSLOSH_ARM_* code without changing state. Disarming
+ * always clears the latch, and returns VSLOSH_ARM_NOT_REQUIRED if passthrough
+ * remains active because passthrough_require_arm is false.
+ */
+int vslosh_policy_set_passthrough_armed(vslosh_state_t *st, bool armed);
 
 /*
  * One decision tick. Pure: identical (state, inputs) yields identical output.

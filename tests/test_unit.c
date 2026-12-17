@@ -112,6 +112,7 @@ static void clear_all_env(void)
         "OPENSLOSHD_GB_CONTROL_PATH", "OPENSLOSHD_GB_DRAW_SENSOR",
         "OPENSLOSHD_RTX_CONTROL_PATH", "OPENSLOSHD_RTX_DRAW_SENSOR",
         "OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W",
+        "OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM",
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         env_set(keys[i], NULL);
@@ -138,6 +139,8 @@ static void test_config_defaults_and_validation(void)
     expect(cfg.pol.dyn_attack_alpha == 0.7, "default attack 0.7");
     expect(cfg.pol.dyn_release_alpha == 0.1, "default release 0.1");
     expect(!cfg.pol.allow_unbounded_psu, "default unbounded 0");
+    expect(cfg.pol.passthrough_require_arm,
+           "default passthrough require-arm 1");
     expect(cfg.pol.ext_psu_slot_reserve_w == 75u,
            "default external-PSU slot reserve 75W");
     expect(!cfg.pol.dry_run, "default dry-run 0");
@@ -185,6 +188,17 @@ static void test_config_defaults_and_validation(void)
     expect(vslosh_config_load(&cfg, NULL) == 0, "slot reserve 300 accepted");
     expect(cfg.pol.ext_psu_slot_reserve_w == 300u, "slot reserve 300 stored");
     env_set("OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W", NULL);
+    env_set("OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM", "2");
+    expect(vslosh_config_load(&cfg, NULL) != 0, "require-arm 2 rejected");
+    env_set("OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM", "true");
+    expect(vslosh_config_load(&cfg, NULL) != 0, "require-arm true rejected");
+    env_set("OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM", "0");
+    expect(vslosh_config_load(&cfg, NULL) == 0, "require-arm 0 accepted");
+    expect(!cfg.pol.passthrough_require_arm, "require-arm 0 stored");
+    env_set("OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM", "1");
+    expect(vslosh_config_load(&cfg, NULL) == 0, "require-arm 1 accepted");
+    expect(cfg.pol.passthrough_require_arm, "require-arm 1 stored");
+    env_set("OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM", NULL);
     env_set("OPENSLOSHD_MODE", NULL);
     env_set("OPENSLOSHD_TOTAL_BUDGET_W", NULL);
 
@@ -292,6 +306,12 @@ static void test_config_diff_alphas(void)
     vslosh_config_diff(&a, &b, diff, sizeof(diff));
     expect(strstr(diff, "ext_psu_slot_reserve_w 75->300") != NULL,
            "diff names the slot reserve change");
+    env_set("OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM", "0");
+    expect(vslosh_config_load(&b, NULL) == 0, "changed require-arm loads");
+    expect(!vslosh_config_equal(&a, &b), "require-arm diff detected");
+    vslosh_config_diff(&a, &b, diff, sizeof(diff));
+    expect(strstr(diff, "passthrough_require_arm 1->0") != NULL,
+           "diff names the require-arm change");
     clear_all_env();
 }
 

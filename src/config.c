@@ -109,7 +109,7 @@ enum {
     K_MODE = 0, K_BUDGET, K_HEADROOM, K_RTXCAP, K_POLL, K_DYNHEAD, K_DYNSTEP,
     K_DYNHYST, K_ALPHA_ATT, K_ALPHA_REL, K_STALE, K_UNBOUNDED, K_DRYRUN,
     K_PSUPATH, K_BUSNAME, K_GBPATH, K_GBDRAW, K_RTXPATH, K_RTXDRAW,
-    K_EXTRES, K_COUNT
+    K_EXTRES, K_PASS_ARM, K_COUNT
 };
 
 static const char *KEY_NAMES[K_COUNT] = {
@@ -133,6 +133,7 @@ static const char *KEY_NAMES[K_COUNT] = {
     "OPENSLOSHD_RTX_CONTROL_PATH",
     "OPENSLOSHD_RTX_DRAW_SENSOR",
     "OPENSLOSHD_EXTERNAL_PSU_SLOT_RESERVE_W",
+    "OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM",
 };
 
 static int apply_key(vslosh_cfg_t *cfg, int k, const char *value)
@@ -244,6 +245,13 @@ static int apply_key(vslosh_cfg_t *cfg, int k, const char *value)
             return -1;
         }
         cfg->pol.allow_unbounded_psu = b;
+        return 0;
+    case K_PASS_ARM:
+        if (parse_bool01(value, &b) != 0) {
+            reject(cfg, KEY_NAMES[k], "expected 0 or 1");
+            return -1;
+        }
+        cfg->pol.passthrough_require_arm = b;
         return 0;
     case K_DRYRUN:
         if (parse_bool01(value, &b) != 0) {
@@ -434,6 +442,7 @@ void vslosh_config_defaults(vslosh_cfg_t *cfg)
     cfg->pol.dyn_attack_alpha = 0.7;
     cfg->pol.dyn_release_alpha = 0.1;
     cfg->pol.allow_unbounded_psu = false;
+    cfg->pol.passthrough_require_arm = true;
     cfg->pol.ext_psu_slot_reserve_w = 75u;
     cfg->pol.dry_run = false;
 
@@ -561,6 +570,7 @@ bool vslosh_config_equal(const vslosh_cfg_t *a, const vslosh_cfg_t *b)
         a->pol.dyn_release_alpha != b->pol.dyn_release_alpha ||
         a->pol.stale_ms != b->pol.stale_ms ||
         a->pol.allow_unbounded_psu != b->pol.allow_unbounded_psu ||
+        a->pol.passthrough_require_arm != b->pol.passthrough_require_arm ||
         a->pol.ext_psu_slot_reserve_w != b->pol.ext_psu_slot_reserve_w ||
         a->pol.dry_run != b->pol.dry_run ||
         strcmp(a->bus_name, b->bus_name) != 0 ||
@@ -640,6 +650,16 @@ const char *vslosh_config_diff(const vslosh_cfg_t *old,
         n = snprintf(buf + used, bufsize - used, "%sallow_unbounded_psu %d->%d",
                      used ? "; " : "", old->pol.allow_unbounded_psu ? 1 : 0,
                      newc->pol.allow_unbounded_psu ? 1 : 0);
+        if (n > 0 && (size_t)n < bufsize - used) {
+            used += (size_t)n;
+        }
+    }
+    if (old->pol.passthrough_require_arm != newc->pol.passthrough_require_arm) {
+        n = snprintf(buf + used, bufsize - used,
+                     "%spassthrough_require_arm %d->%d",
+                     used ? "; " : "",
+                     old->pol.passthrough_require_arm ? 1 : 0,
+                     newc->pol.passthrough_require_arm ? 1 : 0);
         if (n > 0 && (size_t)n < bufsize - used) {
             used += (size_t)n;
         }

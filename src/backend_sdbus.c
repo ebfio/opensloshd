@@ -66,6 +66,9 @@ struct sdbus_ctx {
     bool obs_claimed;
     bool obs_exported;
 
+    vslosh_arm_fn arm_fn;
+    void *arm_ctx;
+
     /* observability snapshot served to D-Bus getters */
     struct {
         uint32_t gb_cap;
@@ -73,6 +76,7 @@ struct sdbus_ctx {
         uint32_t budget;
         int failsafe;
         int dry_run;
+        int passthrough_armed;
         uint64_t age_ms;
         char mode[48];
         char reason[48];
@@ -718,11 +722,60 @@ static int obs_get(sd_bus *bus, const char *path, const char *interface,
     if (strcmp(property, "DryRun") == 0) {
         return sd_bus_message_append_basic(reply, 'b', &c->obs.dry_run);
     }
+    if (strcmp(property, "PassthroughArmed") == 0) {
+        return sd_bus_message_append_basic(reply, 'b',
+                                           &c->obs.passthrough_armed);
+    }
     if (strcmp(property, "LastTelemetryAgeMs") == 0) {
         return sd_bus_message_append_basic(reply, 't', &c->obs.age_ms);
     }
     return sd_bus_error_set(ret_error, SD_BUS_ERROR_INVALID_ARGS,
                             "unknown property");
+}
+
+static int obs_set_arm(sd_bus_message *m, struct sdbus_ctx *c, bool armed,
+                       sd_bus_error *ret_error)
+{
+    int rc;
+
+    if (c->arm_fn == NULL) {
+        return sd_bus_error_set(ret_error, SD_BUS_ERROR_NOT_SUPPORTED,
+                                "passthrough control unavailable");
+    }
+    rc = c->arm_fn(c->arm_ctx, armed);
+    if (rc == VSLOSH_ARM_OK) {
+        c->obs.passthrough_armed = armed ? 1 : 0;
+        return sd_bus_reply_method_return(m, "");
+    }
+    if (rc == VSLOSH_ARM_NOT_PASSTHROUGH) {
+        return sd_bus_error_set(ret_error, SD_BUS_ERROR_FAILED,
+                                "OPENSLOSHD_MODE is not passthrough");
+    }
+    if (rc == VSLOSH_ARM_NO_UNBOUNDED_PSU) {
+        return sd_bus_error_set(ret_error, SD_BUS_ERROR_FAILED,
+                                "OPENSLOSHD_ALLOW_UNBOUNDED_PSU is not 1");
+    }
+    if (rc == VSLOSH_ARM_NOT_REQUIRED) {
+        c->obs.passthrough_armed = 0;
+        return sd_bus_error_set(
+            ret_error, SD_BUS_ERROR_FAILED,
+            "cannot disarm while OPENSLOSHD_PASSTHROUGH_REQUIRE_ARM=0; "
+            "set it to 1 or change OPENSLOSHD_MODE and reload");
+    }
+    return sd_bus_error_set(ret_error, SD_BUS_ERROR_FAILED,
+                            "passthrough state change rejected");
+}
+
+static int obs_arm_passthrough(sd_bus_message *m, void *userdata,
+                               sd_bus_error *ret_error)
+{
+    return obs_set_arm(m, (struct sdbus_ctx *)userdata, true, ret_error);
+}
+
+static int obs_disarm_passthrough(sd_bus_message *m, void *userdata,
+                                  sd_bus_error *ret_error)
+{
+    return obs_set_arm(m, (struct sdbus_ctx *)userdata, false, ret_error);
 }
 
 static const sd_bus_vtable OBS_VTABLE[] = {
@@ -734,9 +787,25 @@ static const sd_bus_vtable OBS_VTABLE[] = {
     SD_BUS_PROPERTY("ActiveCapReason", "s", obs_get, 0, 0),
     SD_BUS_PROPERTY("FailsafeActive", "b", obs_get, 0, 0),
     SD_BUS_PROPERTY("DryRun", "b", obs_get, 0, 0),
+    SD_BUS_PROPERTY("PassthroughArmed", "b", obs_get, 0, 0),
     SD_BUS_PROPERTY("LastTelemetryAgeMs", "t", obs_get, 0, 0),
+    SD_BUS_METHOD("ArmPassthrough", "", "", obs_arm_passthrough, 0),
+    SD_BUS_METHOD("DisarmPassthrough", "", "", obs_disarm_passthrough, 0),
     SD_BUS_VTABLE_END,
 };
+
+void vslosh_backend_sdbus_set_arm_handler(vslosh_backend_t *b,
+                                          vslosh_arm_fn fn, void *ctx)
+{
+    struct sdbus_ctx *c;
+
+    if (b == NULL || b->ctx == NULL) {
+        return;
+    }
+    c = (struct sdbus_ctx *)b->ctx;
+    c->arm_fn = fn;
+    c->arm_ctx = ctx;
+}
 
 void vslosh_backend_sdbus_claim(vslosh_backend_t *b, bool dry_run_suffix)
 {
@@ -782,7 +851,7 @@ void vslosh_backend_sdbus_claim(vslosh_backend_t *b, bool dry_run_suffix)
 
 void vslosh_backend_sdbus_update_observability(
     vslosh_backend_t *b, const vslosh_output_t *out, const char *mode_str,
-    bool dry_run)
+    bool dry_run, bool passthrough_armed)
 {
     struct sdbus_ctx *c = (struct sdbus_ctx *)b->ctx;
 
@@ -794,6 +863,7 @@ void vslosh_backend_sdbus_update_observability(
     c->obs.budget = out->effective_budget_w;
     c->obs.failsafe = out->failsafe ? 1 : 0;
     c->obs.dry_run = dry_run ? 1 : 0;
+    c->obs.passthrough_armed = passthrough_armed ? 1 : 0;
     c->obs.age_ms = out->telemetry_age_ms;
     snprintf(c->obs.mode, sizeof(c->obs.mode), "%s",
              mode_str != NULL ? mode_str : "?");

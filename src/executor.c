@@ -73,6 +73,11 @@ int vslosh_executor_init(vslosh_executor_t *ex, vslosh_backend_t *b,
            b->name, vslosh_mode_str(pol.mode), pol.budget_w,
            pol.headroom_w, ex->cfg.poll_ms,
            pol.dry_run ? "1" : "0");
+    if (pol.mode == VSLOSH_MODE_PASSTHROUGH && pol.allow_unbounded_psu &&
+        pol.passthrough_require_arm) {
+        ex_log(ex, "PASSTHROUGH disarmed on start (holding static safe cap "
+                   "until ArmPassthrough is called)");
+    }
     return 0;
 }
 
@@ -80,12 +85,16 @@ void vslosh_executor_reconfig(vslosh_executor_t *ex, const vslosh_cfg_t *cfg)
 {
     vslosh_config_t pol;
     char diff[512];
+    bool was_armed = ex->state.passthrough_armed;
 
     vslosh_config_diff(&ex->cfg, cfg, diff, sizeof(diff));
     ex->cfg = *cfg;
     policy_view(ex, &pol);
     vslosh_policy_reconfig(&ex->state, &pol);
     ex_log(ex, "RECONFIG %s", diff);
+    if (was_armed && !ex->state.passthrough_armed) {
+        ex_log(ex, "PASSTHROUGH auto-disarmed by SIGHUP reconfig");
+    }
 }
 
 int vslosh_executor_reload(vslosh_executor_t *ex, const char *conf_override)
@@ -257,4 +266,28 @@ const vslosh_output_t *vslosh_executor_output(const vslosh_executor_t *ex)
 bool vslosh_executor_dry_run(const vslosh_executor_t *ex)
 {
     return effective_dry_run(ex);
+}
+
+int vslosh_executor_set_passthrough_armed(vslosh_executor_t *ex, bool armed)
+{
+    bool was = ex->state.passthrough_armed;
+    int rc = vslosh_policy_set_passthrough_armed(&ex->state, armed);
+
+    if (rc != VSLOSH_ARM_OK) {
+        ex_log(ex, "PASSTHROUGH %s REJECTED (rc=%d)",
+               armed ? "ARM" : "DISARM", rc);
+        return rc;
+    }
+    if (armed && !was) {
+        ex_log(ex, "PASSTHROUGH ARMED (external PSU confirmed, volatile "
+                   "until stop/restart)");
+    } else if (!armed && was) {
+        ex_log(ex, "PASSTHROUGH DISARMED (returning to static safe cap)");
+    }
+    return VSLOSH_ARM_OK;
+}
+
+bool vslosh_executor_passthrough_armed(const vslosh_executor_t *ex)
+{
+    return ex->state.passthrough_armed;
 }
